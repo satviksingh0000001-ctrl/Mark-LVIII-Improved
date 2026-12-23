@@ -98,13 +98,19 @@ def _apply_ui_scale() -> None:
 
 
 class JarvisUI:
-    def __init__(self, face_path: str, size=None):
+    def __init__(self, face_path: str, size=None, start_hidden: bool = False):
         _apply_ui_scale()
         self._app = QApplication.instance() or QApplication(sys.argv)
+        self._app.setQuitOnLastWindowClosed(False)
         self._app.setStyle("Fusion")
         self._win = MainWindow(face_path)
         self.root = _RootShim(self._app)
-        self._win.show()
+
+        # Keep the setup screen visible if initial configuration is incomplete.
+        if start_hidden and self._win._ready:
+            self._win.hide()
+        else:
+            self._win.show()
 
     @property
     def muted(self) -> bool:
@@ -159,6 +165,18 @@ class JarvisUI:
     def on_audio_device_change(self, cb):
         self._win.on_audio_device_change = cb
 
+    def show_window(self) -> None:
+        """Thread-safe: restore and foreground the JARVIS window."""
+        self._win._show_window_sig.emit()
+
+    def hide_window(self) -> None:
+        """Thread-safe: hide JARVIS while keeping its tray process alive."""
+        self._win._hide_window_sig.emit()
+
+    def set_listening_paused(self, paused: bool) -> None:
+        """Thread-safe: pause or resume audio input and sync tray actions."""
+        self._win._listening_control_sig.emit(bool(paused))
+
     def show_confirm(self, title: str, detail: str) -> None:
         """Thread-safe: raise the irreversible-action gate. Called from action
         handlers running in executor threads, so it goes through a signal."""
@@ -199,6 +217,14 @@ class JarvisUI:
     @on_wake_manual.setter
     def on_wake_manual(self, cb):
         self._win.on_wake_manual = cb
+
+    @property
+    def on_listening_pause(self):
+        return self._win.on_listening_pause
+
+    @on_listening_pause.setter
+    def on_listening_pause(self, cb):
+        self._win.on_listening_pause = cb
 
     @property
     def wake_get_state(self):

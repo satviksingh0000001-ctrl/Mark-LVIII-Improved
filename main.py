@@ -374,12 +374,39 @@ def _clean_transcript(text: str) -> str:
     return text.strip()
 
 TOOL_DECLARATIONS = [
+    {
+        "name": "show_jarvis_window",
+        "description": (
+            "Bring the JARVIS application window to the foreground and make it visible. "
+            "Call ONLY when the user explicitly wants to see, open, restore, display, "
+            "or bring the JARVIS window/UI onto the screen. Understand natural phrasing "
+            "in any language, including requests like 'Jarvis saamne aa', "
+            "'show yourself', 'open your UI', 'come to focus', or 'bring your window up'. "
+            "Do NOT call for the wake phrase 'Hey Jarvis', ordinary conversation, "
+            "or requests merely mentioning the screen."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {},
+        }
+    },
+
     # ── Inline tools ─────────────────────────────────────────────────────────
     # These stay here (rather than in an actions/*.py TOOL dict) because their
     # handling is woven into live-session state — vision capture/injection,
     # camera stream, memory writes, the monitor engine, and shutdown. All other
     # tools live in their own action file and are auto-discovered by
     # core.action_loader (see JarvisLive.__init__).
+    {
+        "name": "hide_jarvis_window",
+        "description": (
+            "Hide the JARVIS application window while keeping JARVIS running "
+            "in the system tray. Call ONLY when the user explicitly asks to hide "
+            "or minimize the JARVIS window. Do NOT call for quit, exit, close, "
+            "or shutdown requests."
+        ),
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
     {
         "name": "system_status",
         "description": (
@@ -585,7 +612,7 @@ def _keep_context_of(exc: BaseException) -> bool:
 
 
 class JarvisLive:
-    def __init__(self, ui: JarvisUI):
+    def __init__(self, ui: JarvisUI, background_start: bool = False):
         # Platform limits are announced once per run, not once per
         # reconnect: a dropped connection is not news about Wayland.
         self._platform_notes_shown = False
@@ -754,7 +781,9 @@ class JarvisLive:
         # ── Wake word ────────────────────────────────────────────────────────
         # _awake gates the mic (see _listen_audio) and the background speakers.
         # It is True whenever wake word is OFF, so default behaviour is unchanged.
-        self._wake_enabled     = get_wake_word_enabled()
+        self._background_start = bool(background_start)
+        self._listening_paused = False
+        self._wake_enabled     = self._background_start or get_wake_word_enabled()
         self._awake            = not self._wake_enabled
         self._wake_detector: WakeWordDetector | None = None
         self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
@@ -771,10 +800,16 @@ class JarvisLive:
         self.ui.wake_is_ready    = wake_is_ready          # () -> bool
         self.ui.wake_get_state   = self._wake_state       # () -> dict
         self.ui.on_wake_toggle   = self._ui_wake_toggle   # (enable: bool) -> str
-        self.ui.on_wake_manual   = self._ui_wake_manual   # () -> toggle awake/asleep
+        self.ui.on_wake_manual   = self._ui_wake_manual
+        self.ui.on_listening_pause = self._ui_listening_pause  # (paused: bool) -> None
         self.ui.on_wake_install  = self._ui_wake_install  # () -> (ok, msg)
 
     # ── Wake word: state machine ─────────────────────────────────────────────
+
+    def _ui_listening_pause(self, paused: bool):
+        self._listening_paused = bool(paused)
+        state = 'paused' if self._listening_paused else 'resumed'
+        print(f'[JARVIS] Listening {state}.')
 
     def _wake_state(self) -> dict:
         # A loaded, running detector is definitively ready; otherwise fall back
@@ -1613,7 +1648,15 @@ class JarvisLive:
         result = "Done."
 
         try:
-            if name == "recall_memory":
+            if name == "show_jarvis_window":
+                self.ui.show_window()
+                result = "JARVIS window restored and brought to the foreground."
+
+            elif name == "hide_jarvis_window":
+                self.ui.hide_window()
+                result = "JARVIS window hidden. JARVIS remains active in the system tray."
+
+            elif name == "recall_memory":
                 # Local file search: no network, no second model. Kept out of
                 # the executor deliberately — it is a dictionary scan over a few
                 # hundred short strings, and a thread hop would cost more than
@@ -1815,6 +1858,8 @@ class JarvisLive:
             # Locked (core/inputlock): this computer's microphone is not
             # listened to at all - not even for the wake word.
             if inputlock.held():
+                return
+            if self._listening_paused:
                 return
             # ── Wake-word gate ───────────────────────────────────────────────
             # While asleep, the mic audio NEVER goes to Gemini (nothing is
@@ -2541,7 +2586,9 @@ class JarvisLive:
                 # No audio for 1 s → phone mic inactive, give PC mic back
                 self._phone_active = False
                 continue
-            self._phone_active = True   # phone is streaming — silence PC mic
+            self._phone_active = True
+            if self._listening_paused:
+                continue  # discard phone audio while paused
             with self._speaking_lock:
                 speaking = self._is_speaking
             if not speaking and not self.ui.muted:
@@ -2854,13 +2901,24 @@ class JarvisLive:
                         # Off the event loop: the first model load takes seconds.
                         wake_ok = await asyncio.to_thread(self._ensure_wake_detector)
                         if not wake_ok:
-                            self.ui.write_log(
-                                "SYS: Wake word could not start — listening normally instead. "
-                                "Turn WAKE WORD off and on in CONTROLS to set it up again.")
-                    if self._wake_enabled and wake_ok and (first_connect or not self._awake):
+                            if self._background_start:
+                                self.ui.write_log(
+                                    "SYS: Wake word could not start - background startup will remain asleep.")
+                            else:
+                                self.ui.write_log(
+                                    "SYS: Wake word could not start - listening normally instead. "
+                                    "Turn WAKE WORD off and on in CONTROLS to set it up again.")
+                    if self._background_start and not wake_ok:
                         self._awake = False
                         self.ui.set_state("SLEEPING")
-                        self.ui.write_log("SYS: JARVIS online — sleeping. Say 'Hey Jarvis' to wake me.")
+                        self.ui.write_log(
+                            "SYS: Background startup is locked - wake-word detector unavailable. "
+                            "JARVIS will remain asleep rather than listen continuously."
+                        )
+                    elif self._wake_enabled and wake_ok and (first_connect or not self._awake):
+                        self._awake = False
+                        self.ui.set_state("SLEEPING")
+                        self.ui.write_log("SYS: JARVIS online - sleeping. Say 'Hey Jarvis' to wake me.")
                     else:
                         self._awake = True
                         self.ui.set_state("LISTENING")
@@ -3074,12 +3132,13 @@ def _exit_process(code: int = 0) -> None:
 
 
 def main():
-    ui = JarvisUI("face.png")
+    background_start = "--background" in sys.argv
+    ui = JarvisUI("face.png", start_hidden=background_start)
     holder: dict = {}
 
     def runner():
         ui.wait_for_api_key()
-        jarvis = JarvisLive(ui)
+        jarvis = JarvisLive(ui, background_start=background_start)
         holder["jarvis"] = jarvis
         try:
             asyncio.run(jarvis.run())

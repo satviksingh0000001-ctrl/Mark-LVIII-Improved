@@ -19,18 +19,19 @@ import psutil
 from PyQt6.QtCore import (
     QEasingCurve, QLineF, QMimeData, QObject, QParallelAnimationGroup, QPointF,
     QPoint, QPropertyAnimation, QRect, QRectF, QSize, QSizeF, Qt, QTimer,
-    QUrl, pyqtSignal,
+    QUrl, pyqtSignal, QEvent,
 )
 from PyQt6.QtGui import (
     QBrush, QColor, QConicalGradient, QDragEnterEvent, QDropEvent, QFont,
     QFontDatabase, QKeySequence, QLinearGradient, QPainter, QPainterPath,
-    QPen, QPixmap, QRadialGradient, QShortcut,
+    QPen, QPixmap, QRadialGradient, QShortcut, QAction,
 )
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
     QGraphicsScene, QGraphicsView, QGraphicsPixmapItem,
     QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar, QSlider,
+    QMenu, QSystemTrayIcon, QStyle,
 )
 
 from gui.theme import (
@@ -110,6 +111,9 @@ class MainWindow(QMainWindow):
     _video_open_sig  = pyqtSignal(str, str, bool, str)  # video, title, muted, audio
     _image_open_sig  = pyqtSignal(str, str)   # still picture on the HUD: path, title
     _wake_btns_sig   = pyqtSignal()          # wake state resolved off-thread
+    _show_window_sig = pyqtSignal()          # restore JARVIS window from any thread
+    _hide_window_sig = pyqtSignal()          # hide JARVIS window from any thread
+    _listening_control_sig = pyqtSignal(bool) # pause/resume listening from any thread
     _video_close_sig = pyqtSignal()
     _video_mute_sig  = pyqtSignal(bool)
     _video_seek_sig  = pyqtSignal(float, bool)          # seconds, relative
@@ -155,7 +159,8 @@ class MainWindow(QMainWindow):
         self.get_plugins       = None   # callable: () -> list[dict], set by JarvisLive
         self.get_plugin_settings = None # callable: () -> list[dict] settings schemas, set by JarvisLive
         self.on_wake_toggle    = None   # callable: (enable: bool) -> str, set by JarvisLive
-        self.on_wake_manual    = None   # callable: () -> None — manual sleep/wake
+        self.on_wake_manual    = None
+        self.on_listening_pause = None  # callable: (paused: bool) -> None
         self.on_push_to_talk   = None   # callable: (enable: bool) -> str scope
         self.ptt_hold          = None   # callable: (held: bool) -> None — windowed chord
         self.wake_get_state    = None   # callable: () -> dict {enabled, awake, ready}
@@ -421,6 +426,9 @@ class MainWindow(QMainWindow):
         self._cam_stream_sig.connect(self._on_cam_stream)
         self._cam_frame_sig.connect(self._on_cam_frame)
         self._wake_btns_sig.connect(self._refresh_wake_btns)
+        self._show_window_sig.connect(self._tray_show_window)
+        self._hide_window_sig.connect(self._tray_hide_window)
+        self._listening_control_sig.connect(self._tray_set_listening)
         self._video_open_sig.connect(self._on_video_open)
         self._image_open_sig.connect(self._on_image_open)
         self._video_close_sig.connect(self._on_video_close)
@@ -464,6 +472,101 @@ class MainWindow(QMainWindow):
         LOOK.on_change(lambda _k: self._on_look_changed(_k))
         QTimer.singleShot(0, self._update_connectors)
         QTimer.singleShot(250, self._start_boot)
+
+        # System tray integration
+        self._tray_icon = None
+        self._tray_pause_action = None
+        self._tray_resume_action = None
+        self._init_system_tray()
+
+    def _init_system_tray(self):
+        """Create the Windows system tray icon and its controls."""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+
+        icon = self.windowIcon()
+        if icon.isNull():
+            icon = QApplication.style().standardIcon(
+                QStyle.StandardPixmap.SP_ComputerIcon
+            )
+
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip(self.windowTitle())
+
+        menu = QMenu(self)
+
+        show_action = QAction("Show JARVIS", self)
+        show_action.triggered.connect(self._tray_show_window)
+        menu.addAction(show_action)
+
+        menu.addSeparator()
+
+        self._tray_pause_action = QAction("Pause Listening", self)
+        self._tray_pause_action.triggered.connect(
+            lambda: self._tray_set_listening(True)
+        )
+        menu.addAction(self._tray_pause_action)
+
+        self._tray_resume_action = QAction("Resume Listening", self)
+        self._tray_resume_action.triggered.connect(
+            lambda: self._tray_set_listening(False)
+        )
+        menu.addAction(self._tray_resume_action)
+
+        menu.addSeparator()
+
+        exit_action = QAction("Exit", self)
+        exit_action.triggered.connect(self.close)
+        menu.addAction(exit_action)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._tray_activated)
+        tray.show()
+
+        self._tray_icon = tray
+        self._update_tray_pause_actions(False)
+
+    def _tray_show_window(self):
+        self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _tray_hide_window(self):
+        self.hide()
+
+    def _tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self._tray_show_window()
+
+    def _update_tray_pause_actions(self, paused):
+        if self._tray_pause_action is not None:
+            self._tray_pause_action.setEnabled(not paused)
+        if self._tray_resume_action is not None:
+            self._tray_resume_action.setEnabled(paused)
+
+    def _tray_set_listening(self, paused):
+        callback = self.on_listening_pause
+        if callback:
+            try:
+                callback(bool(paused))
+                self._update_tray_pause_actions(bool(paused))
+            except Exception as exc:
+                print(f"[JARVIS] Tray listening control failed: {exc}")
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+
+        if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
+            if self._tray_icon is not None and self._tray_icon.isVisible():
+                QTimer.singleShot(0, self.hide)
+
+    def closeEvent(self, event):
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
+
+        event.accept()
+        QApplication.quit()
 
     def _show_camera_frame(self, img_bytes: bytes):
         """Slot — display camera preview overlay (main thread)."""
@@ -2604,7 +2707,7 @@ class MainWindow(QMainWindow):
                     pythonw = Path(sys.executable).parent / "pythonw.exe"
                     exe = str(pythonw if pythonw.exists() else sys.executable)
                     winreg.SetValueEx(reg, "JARVIS_AI", 0, winreg.REG_SZ,
-                                      f'"{exe}" "{script}"')
+                                      f'"{exe}" "{script}" --background')
                 winreg.CloseKey(reg)
             elif _OS == "Darwin":
                 plist_dir = Path.home() / "Library" / "LaunchAgents"
