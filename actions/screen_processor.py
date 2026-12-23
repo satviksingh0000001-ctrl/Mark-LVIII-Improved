@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from core.lazyimport import LazyModule, installed
+from actions.cursor_overlay import draw_cursor_overlay
 
 # OpenCV is 224 ms and is only ever touched by the webcam path — see
 # core/lazyimport.py. Screen capture, which is what this action does on almost
@@ -99,6 +100,16 @@ def _capture_screen() -> tuple[bytes, str]:
         target   = monitors[1] if len(monitors) > 1 else monitors[0]
         shot     = sct.grab(target)
         png      = mss.tools.to_png(shot.rgb, shot.size)
+
+    if _PIL:
+        img = PIL.Image.open(io.BytesIO(png)).convert("RGB")
+        img, cursor = draw_cursor_overlay(
+            img,
+            origin=(target["left"], target["top"]),
+        )
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        png = buf.getvalue()
 
     return _compress(png, "PNG")
 

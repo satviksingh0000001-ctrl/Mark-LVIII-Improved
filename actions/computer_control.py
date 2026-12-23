@@ -17,6 +17,7 @@ from pathlib import Path
 
 from core import appidentity, outcome
 from core.lazyimport import LazyModule, installed
+from actions.cursor_overlay import draw_cursor_overlay
 
 # pyautogui and pyperclip are imported on first USE, not at launch — see
 # core/lazyimport.py for why and for what stays the same. The flags still mean
@@ -266,6 +267,7 @@ def _screenshot(save_path: str | None = None) -> str:
     _require_pyautogui()
     path = _safe_screenshot_path(save_path)
     img  = pyautogui.screenshot()
+    img, cursor = draw_cursor_overlay(img)
     img.save(str(path))
     return f"Screenshot saved: {path}"
 
@@ -473,12 +475,20 @@ def _screen_find(description: str) -> tuple[int, int] | None:
         _require_pyautogui()
         w, h  = pyautogui.size()
         img   = pyautogui.screenshot()
+        img, cursor = draw_cursor_overlay(img)
         buf   = io.BytesIO()
         img.save(buf, format="PNG")
         image_bytes = buf.getvalue()
 
+        cursor_info = (
+            f"The mouse cursor is at screen coordinates {cursor}. A red crosshair marks it. "
+            if cursor is not None else
+            "The mouse cursor position is unavailable. "
+        )
+
         prompt = (
             f"This is a screenshot of a {w}×{h} pixel screen. "
+            f"{cursor_info}"
             f"Locate the UI element described as: '{description}'. "
             f"Reply with ONLY the center coordinates as: x,y "
             f"If the element is not visible, reply: NOT_FOUND"
